@@ -1,0 +1,98 @@
+<!doctype html><html lang="vi"><head><meta charset="utf-8"><title>WinnerX Nav</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>:root{color-scheme:dark}body{margin:0;padding:16px;background:#05070a;color:#fff;font:17px system-ui}
+button,input{font:inherit;box-sizing:border-box;width:100%;padding:14px;margin:6px 0;border-radius:10px;border:1px solid #334155;background:#16a34a;color:#fff}
+input{background:#0e1116}#nav{font-size:44px;font-weight:700;text-align:center;margin:16px 0}#log{color:#94a3b8}</style></head><body>
+<button id="bt">1. Kết nối màn hình</button>
+<input id="q" placeholder="Điểm đến (địa chỉ, tên nơi, hoặc: vĩ độ, kinh độ)">
+<button id="go">2. Chỉ đường</button><button id="sim">Chạy thử tại chỗ</button>
+<div id="nav">--</div><div id="log"></div>
+<script>
+const SVC='dd3f0ad1-6239-4e1f-81f1-91f6c9f01d86',WR='dd3f0ad3-6239-4e1f-81f1-91f6c9f01d86';
+const $=id=>document.getElementById(id), log=t=>$('log').textContent=t;
+let chr=null,busy=false,pos=null,dest=null,route=null,off=0,lastReq=0,simTimer=null,dir=0,text='';
+const M=111320, xy=(p,o)=>[(p[0]-o[0])*M*Math.cos(o[1]*Math.PI/180),(p[1]-o[1])*M];
+
+$('bt').onclick=async()=>{try{
+  const dev=await navigator.bluetooth.requestDevice({filters:[{services:[SVC]}]});
+  const connect=async()=>{const s=await dev.gatt.connect();chr=await(await s.getPrimaryService(SVC)).getCharacteristic(WR);log('Đã kết nối '+dev.name)};
+  dev.addEventListener('gattserverdisconnected',()=>{chr=null;log('Mất kết nối, đang nối lại…');setTimeout(()=>connect().catch(e=>log('Bấm Kết nối lại: '+e.message)),1500)});
+  await connect(); watch(); navigator.wakeLock?.request('screen').catch(()=>{});
+}catch(e){log('Lỗi Bluetooth: '+e.message)}};
+
+async function send(){
+  if(!chr||busy)return; busy=true;
+  const t=new TextEncoder().encode(text);
+  try{await chr.writeValue(new Uint8Array([1,0,dir,...t.slice(0,15)]))}catch(e){log('Lỗi gửi: '+e.message)}
+  busy=false;
+}
+setInterval(send,1000);
+
+let watching=false;
+function watch(){if(watching)return;watching=true;
+  navigator.geolocation.watchPosition(p=>{if(simTimer)return;pos=[p.coords.longitude,p.coords.latitude];update()},
+    e=>log('Lỗi GPS: '+e.message),{enableHighAccuracy:true,maximumAge:1000});}
+
+$('go').onclick=async()=>{try{
+  watch(); if(!pos)return log('Đang chờ GPS, bấm lại sau vài giây');
+  const q=$('q').value.trim(), m=q.match(/^(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)$/);
+  if(m)dest=[+m[2],+m[1]];
+  else{const r=await(await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&accept-language=vi&q='+encodeURIComponent(q))).json();
+    if(!r[0])return log('Không tìm thấy, thử nhập tọa độ');dest=[+r[0].lon,+r[0].lat];log(r[0].display_name)}
+  await plan();
+}catch(e){log('Lỗi: '+e.message)}};
+
+async function plan(){
+  lastReq=Date.now();
+  const url=`https://router.project-osrm.org/route/v1/driving/${pos};${dest}?overview=full&geometries=geojson&steps=true`;
+  let j=await(await fetch(url+'&exclude=motorway')).json();
+  if(j.code==='InvalidValue'){j=await(await fetch(url)).json();log('Lưu ý: tuyến chưa loại cao tốc')} if(j.code!=='Ok')return log('Không tìm được đường: '+j.code);
+  const line=j.routes[0].geometry.coordinates, cum=[0];
+  for(let i=1;i<line.length;i++){const d=xy(line[i],line[i-1]);cum.push(cum[i-1]+Math.hypot(...d))}
+  const steps=j.routes[0].legs[0].steps, total=steps.reduce((a,s)=>a+s.distance,0), k=cum.at(-1)/(total||1);
+  let at=0; const turns=[];
+  steps.forEach((s,i)=>{const t=s.maneuver.type;
+    if(t!=='depart'&&!t.startsWith('exit ')&&t!=='new name')turns.push({at:at*k,code:code(s,steps[i+1])});
+    at+=s.distance});
+  route={line,cum,turns};off=0;update();
+}
+
+function code(s,next){
+  const {type,modifier:m='',bearing_before:b}=s.maneuver;
+  if(type==='arrive')return 4;
+  if(type==='roundabout'||type==='rotary'){
+    if(!next)return 26;
+    const a=((next.maneuver.bearing_after-b+540)%360)-180;
+    return 23+[135,90,45,0,-45,-90,-135,180].reduce((best,v,i,A)=>{const d=x=>Math.abs(((a-x+540)%360)-180);return d(v)<d(A[best])?i:best},0);
+  }
+  const side=m.includes('left')?0:1;
+  if(type==='off ramp')return 21+side;
+  if(type==='fork'&&m.includes('slight'))return 6+side;
+  return {left:8,right:10,'slight left':2,'slight right':3,'sharp left':11,'sharp right':12,straight:13,uturn:14}[m]||13;
+}
+
+function update(){
+  if(!route||!pos)return;
+  let best=1e9,s=0;
+  for(let i=1;i<route.line.length;i++){
+    const a=xy(route.line[i-1],pos),b=xy(route.line[i],pos),dx=b[0]-a[0],dy=b[1]-a[1];
+    const t=Math.max(0,Math.min(1,-(a[0]*dx+a[1]*dy)/(dx*dx+dy*dy||1))), d=Math.hypot(a[0]+t*dx,a[1]+t*dy);
+    if(d<best){best=d;s=route.cum[i-1]+t*(route.cum[i]-route.cum[i-1])}
+  }
+  off=best>50?off+1:0;
+  if(off>=4){dir=9;text='';show();if(Date.now()-lastReq>15000)plan().catch(e=>log(e.message));return}
+  const n=route.turns.find(t=>t.at>s+8)||route.turns.at(-1), d=Math.max(0,n.at-s);
+  dir=n.code; text=d>=1000?(d/1000).toFixed(1)+'km':Math.round(d/10)*10+'m'; show();
+}
+function show(){const N={4:'Đến nơi',8:'⬅ Trái',10:'Phải ➡',9:'Lệch đường',13:'⬆ Thẳng',14:'Quay đầu'};
+  $('nav').textContent=(N[dir]||(dir>=23?'Vòng xuyến':[2,6,11,21].includes(dir)?'Trái':'Phải'))+' '+text}
+
+$('sim').onclick=()=>{
+  if(!route)return log('Bấm Chỉ đường trước');
+  if(simTimer){clearInterval(simTimer);simTimer=null;return}
+  let s=0;simTimer=setInterval(()=>{s+=15;const i=route.cum.findIndex(c=>c>=s);
+    if(i<1){clearInterval(simTimer);simTimer=null;return}
+    const f=(s-route.cum[i-1])/(route.cum[i]-route.cum[i-1]||1),a=route.line[i-1],b=route.line[i];
+    pos=[a[0]+(b[0]-a[0])*f,a[1]+(b[1]-a[1])*f];update()},1000);
+};
+</script></body></html>
